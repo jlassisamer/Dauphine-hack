@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/i18n.ts","./src/main.tsx","./src/types.ts","./src/components/audittrust.tsx","./src/components/bridgefunder.tsx","./src/components/countercopilot.tsx","./src/components/curatorconsole.tsx","./src/components/patienttracker.tsx"],"version":"5.9.3"}
