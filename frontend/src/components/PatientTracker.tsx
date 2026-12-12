@@ -22,22 +22,22 @@ interface PatientTrackerProps {
 }
 
 const SAMPLE_PATIENTS = [
-  { id: 'PAT-001', label: 'PAT-001 · Diabète / Tiers Payant' },
-  { id: 'PAT-002', label: 'PAT-002 · Écart APCI détecté' },
-  { id: 'PAT-003', label: 'PAT-003 · Oncologie hors liste' },
-  { id: 'PAT-004', label: 'PAT-004 · Risque rupture adhérence' },
-  { id: 'PAT-005', label: 'PAT-005 · Rupture Kasserine' },
+  { id: 'PAT-TN-001', label: 'PAT-TN-001 · Diabète / Tiers Payant' },
+  { id: 'PAT-TN-002', label: 'PAT-TN-002 · Écart APCI détecté' },
+  { id: 'PAT-TN-003', label: 'PAT-TN-003 · Oncologie hors liste' },
+  { id: 'PAT-TN-004', label: 'PAT-TN-004 · Risque rupture adhérence' },
+  { id: 'PAT-TN-005', label: 'PAT-TN-005 · Rupture Kasserine' },
 ];
 
 export const PatientTracker: React.FC<PatientTrackerProps> = ({ lang }) => {
-  const [patientId, setPatientId] = useState<string>('PAT-001');
+  const [patientId, setPatientId] = useState<string>('PAT-TN-001');
   const [msgLang, setMsgLang] = useState<Lang>(lang);
   const [tracker, setTracker] = useState<PatientTrackerResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [updatingConsent, setUpdatingConsent] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [replyInput, setReplyInput] = useState<string>('');
-  const [localReplies, setLocalReplies] = useState<TrackerMessage[]>([]);
+  const [sendingMessage, setSendingMessage] = useState<boolean>(false);
 
   useEffect(() => {
     setMsgLang(lang);
@@ -50,7 +50,6 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ lang }) => {
   async function loadTracker(id: string) {
     setLoading(true);
     setError(null);
-    setLocalReplies([]);
     try {
       const data = await api.getPatientTracker(id);
       setTracker(data);
@@ -80,9 +79,21 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ lang }) => {
     }
   }
 
-  function handleSendSimulatedReply(e: React.FormEvent) {
+  async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
     if (!replyInput.trim()) return;
+    setSendingMessage(true);
+    setError(null);
+    try {
+      await api.sendPatientMessage(patientId, { text: replyInput.trim(), language: msgLang });
+      setReplyInput('');
+      await loadTracker(patientId);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : err instanceof Error ? err.message : 'Agent indisponible');
+    } finally {
+      setSendingMessage(false);
+    }
+    /* Legacy simulated reply intentionally removed. It must never execute. 
     const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const userMsg: TrackerMessage = {
       id: `local-${Date.now()}`,
@@ -107,6 +118,7 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ lang }) => {
     };
     setLocalReplies((prev) => [...prev, userMsg, botMsg]);
     setReplyInput('');
+    */
   }
 
   function getLocalizedMessageText(m: TrackerMessage): string {
@@ -116,7 +128,7 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ lang }) => {
     return m.text || m.text_derja || m.text_fr || m.text_ar || '';
   }
 
-  const allMessages = [...(tracker?.messages || []), ...localReplies];
+  const allMessages = tracker?.messages || [];
   const primaryVoucher = tracker?.vouchers?.[0];
   const daysRemaining =
     primaryVoucher?.days_remaining_to_file ?? tracker?.filing_countdown_days ?? 45;
@@ -135,7 +147,7 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ lang }) => {
               ? 'مساعد المريض ومرافق العائلة'
               : lang === 'derja'
               ? 'تطبيق المريض والعائلة (واتساب / SMS)'
-              : 'Suivi Patient & Aidant (Simulateur mobile)'}
+              : 'Suivi Patient & Aidant'}
           </h2>
         </div>
 
@@ -320,7 +332,7 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ lang }) => {
           </div>
         </div>
 
-        {/* Right: Mobile WhatsApp/SMS Chat Simulator */}
+        {/* Right: Patient Support Agent */}
         <div className="lg:col-span-6 flex justify-center">
           <div className="w-full max-w-md bg-slate-900 rounded-[2.2rem] p-3 shadow-xl border-4 border-slate-800">
             <div className="bg-[#efeae2] rounded-[1.7rem] overflow-hidden flex flex-col h-[560px]">
@@ -378,7 +390,7 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ lang }) => {
               </div>
 
               <form
-                onSubmit={handleSendSimulatedReply}
+                onSubmit={handleSendMessage}
                 className="bg-slate-100 p-2.5 flex items-center gap-2 border-t border-slate-200"
               >
                 <input
@@ -390,12 +402,13 @@ export const PatientTracker: React.FC<PatientTrackerProps> = ({ lang }) => {
                       ? 'اكتب رد المريض هنا...'
                       : msgLang === 'derja'
                       ? 'جاوب بالدارجة...'
-                      : 'Simuler une réponse patient…'
+                      : 'Écrire au support Sanad…'
                   }
                   className="flex-1 bg-white rounded-full px-3.5 py-2 text-xs text-slate-800 border border-slate-200 focus:outline-none focus:border-teal-500"
                 />
                 <button
                   type="submit"
+                  disabled={sendingMessage || !replyInput.trim()}
                   className="p-2 rounded-full bg-emerald-700 hover:bg-emerald-800 text-white transition-colors"
                 >
                   <Send className="w-3.5 h-3.5" />

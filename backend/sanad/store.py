@@ -125,6 +125,13 @@ class SanadStore:
                     created_at TEXT NOT NULL,
                     payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS patient_messages (message_id TEXT PRIMARY KEY, patient_id TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS agent_runs (run_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS solidarity_requests (request_id TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS solidarity_donations (donation_id TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS solidarity_allocations (allocation_id TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS users (user_id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, role TEXT NOT NULL, password_hash TEXT NOT NULL, active INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS security_audit_events (event_id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, actor_id TEXT, action TEXT NOT NULL, resource_type TEXT NOT NULL, resource_id TEXT, outcome TEXT NOT NULL, payload TEXT NOT NULL);
                 """
             )
             self._conn.commit()
@@ -429,6 +436,72 @@ class SanadStore:
         with self._lock:
             rows = self._conn.execute("SELECT payload FROM ledger_entries ORDER BY created_at DESC").fetchall()
         return [json.loads(r["payload"]) for r in rows]
+
+    def add_patient_message(self, patient_id: str, message: dict[str, Any]) -> dict[str, Any]:
+        import json
+        record = {"message_id": message.get("message_id") or f"MSG-{uuid.uuid4().hex[:10].upper()}", "patient_id": patient_id, "created_at": message.get("created_at") or _utc_now_iso(), **message}
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO patient_messages (message_id, patient_id, created_at, payload) VALUES (?, ?, ?, ?)", (record["message_id"], patient_id, record["created_at"], json.dumps(record, ensure_ascii=False))); self._conn.commit()
+        return record
+
+    def list_patient_messages(self, patient_id: str) -> list[dict[str, Any]]:
+        import json
+        with self._lock: rows = self._conn.execute("SELECT payload FROM patient_messages WHERE patient_id = ? ORDER BY created_at", (patient_id,)).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    def add_agent_run(self, run: dict[str, Any]) -> dict[str, Any]:
+        import json
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO agent_runs (run_id, created_at, payload) VALUES (?, ?, ?)", (run["run_id"], run.get("started_at") or _utc_now_iso(), json.dumps(run, ensure_ascii=False))); self._conn.commit()
+        return run
+
+    # --- Medication solidarity network ---
+    def _upsert_solidarity(self, table: str, key: str, status: str, payload: dict[str, Any]) -> dict[str, Any]:
+        import json
+        column = {"solidarity_requests": "request_id", "solidarity_donations": "donation_id", "solidarity_allocations": "allocation_id"}[table]
+        with self._lock:
+            self._conn.execute(f"INSERT OR REPLACE INTO {table} ({column}, status, payload) VALUES (?, ?, ?)", (key, status, json.dumps(payload, ensure_ascii=False))); self._conn.commit()
+        return payload
+
+    def _list_solidarity(self, table: str) -> list[dict[str, Any]]:
+        import json
+        with self._lock: rows = self._conn.execute(f"SELECT payload FROM {table}").fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    def upsert_solidarity_request(self, payload: dict[str, Any]) -> dict[str, Any]: return self._upsert_solidarity("solidarity_requests", payload["request_id"], payload["status"], payload)
+    def list_solidarity_requests(self) -> list[dict[str, Any]]: return self._list_solidarity("solidarity_requests")
+    def get_solidarity_request(self, request_id: str) -> Optional[dict[str, Any]]: return next((x for x in self.list_solidarity_requests() if x["request_id"] == request_id), None)
+    def upsert_solidarity_donation(self, payload: dict[str, Any]) -> dict[str, Any]: return self._upsert_solidarity("solidarity_donations", payload["donation_id"], payload["status"], payload)
+    def list_solidarity_donations(self) -> list[dict[str, Any]]: return self._list_solidarity("solidarity_donations")
+    def get_solidarity_donation(self, donation_id: str) -> Optional[dict[str, Any]]: return next((x for x in self.list_solidarity_donations() if x["donation_id"] == donation_id), None)
+    def upsert_solidarity_allocation(self, payload: dict[str, Any]) -> dict[str, Any]: return self._upsert_solidarity("solidarity_allocations", payload["allocation_id"], payload["status"], payload)
+    def list_solidarity_allocations(self) -> list[dict[str, Any]]: return self._list_solidarity("solidarity_allocations")
+    def get_solidarity_allocation(self, allocation_id: str) -> Optional[dict[str, Any]]: return next((x for x in self.list_solidarity_allocations() if x["allocation_id"] == allocation_id), None)
+
+    # --- Identity and immutable security audit ---
+    def create_user(self, username: str, password_hash: str, role: str) -> dict[str, Any]:
+        import json
+        record = {"user_id": f"USR-{uuid.uuid4().hex[:10].upper()}", "username": username.lower().strip(), "role": role, "active": True, "created_at": _utc_now_iso()}
+        with self._lock:
+            try: self._conn.execute("INSERT INTO users (user_id, username, role, password_hash, active, payload) VALUES (?, ?, ?, ?, ?, ?)", (record["user_id"], record["username"], role, password_hash, 1, json.dumps(record))); self._conn.commit()
+            except sqlite3.IntegrityError as exc: raise ValueError("Username already exists") from exc
+        return record
+    def get_user_by_username(self, username: str) -> Optional[dict[str, Any]]:
+        import json
+        with self._lock: row = self._conn.execute("SELECT password_hash, payload FROM users WHERE username = ?", (username.lower().strip(),)).fetchone()
+        if not row: return None
+        result = json.loads(row["payload"]); result["password_hash"] = row["password_hash"]; return result
+    def audit_security_event(self, actor_id: str | None, action: str, resource_type: str, resource_id: str | None, outcome: str, details: dict[str, Any] | None = None) -> None:
+        import json
+        event = {"event_id": f"SEC-{uuid.uuid4().hex[:12].upper()}", "timestamp": _utc_now_iso(), "actor_id": actor_id, "action": action, "resource_type": resource_type, "resource_id": resource_id, "outcome": outcome, "details": details or {}}
+        with self._lock:
+            self._conn.execute("INSERT INTO security_audit_events (event_id, timestamp, actor_id, action, resource_type, resource_id, outcome, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (event["event_id"], event["timestamp"], actor_id, action, resource_type, resource_id, outcome, json.dumps(event))); self._conn.commit()
+
+    def list_security_audit_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        import json
+        with self._lock:
+            rows = self._conn.execute("SELECT payload FROM security_audit_events ORDER BY timestamp DESC LIMIT ?", (max(1, min(limit, 500)),)).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
 
     # ==================== SEED DATA ====================
     @staticmethod

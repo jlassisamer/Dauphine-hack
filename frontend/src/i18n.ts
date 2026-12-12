@@ -60,7 +60,7 @@ export const UI_COPY: Record<
       copilot: { label: 'Copilote Comptoir', shortDesc: 'Flux 60s · Voies A–E' },
       tracker: { label: 'Suivi Patient', shortDesc: 'Derja/AR/FR · Consentement' },
       curator: { label: 'Graphe & Curateur', shortDesc: 'Règles datées · Écarts APCI' },
-      funder: { label: 'Fonds Relais & Bailleurs', shortDesc: 'Flottant · Bourses · Matching' },
+      funder: { label: 'Réseau de solidarité', shortDesc: 'Besoins · Contributions · Délivrance' },
       audit: { label: 'Politique, Audit & Confiance', shortDesc: 'Phase 0 · Tier-3 · Red-Team' },
     },
     health: {

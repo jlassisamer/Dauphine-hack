@@ -366,3 +366,11 @@ export interface TrustEvalResponse {
   gold_set_verified: boolean;
   cases: TrustEvalCase[];
 }
+
+export interface SolidarityRequest {
+  request_id: string; beneficiary_id: string; governorate: string; pharmacy_id: string; drug_code: string; medication_name: string;
+  requested_amount_tnd: number; verified_gap_tnd: number; clinical_urgency: number; financial_need: 'low' | 'medium' | 'high'; access_barrier: 'none' | 'moderate' | 'high'; preferred_language: LanguageCode; intake_channel: string; consent_granted: boolean; status: string; reviewer_note: string; submitted_at: string; priority_score?: number | null; priority_explanation: string[];
+}
+export interface SolidarityDonation { donation_id: string; donor_label: string; amount_tnd: number; remaining_tnd: number; governorate_preference?: string | null; medication_category?: string | null; status: string; committed_at: string; payment_reference?: string | null; }
+export interface SolidarityAllocation { allocation_id: string; request_id: string; donation_id: string; amount_tnd: number; priority_score: number; rationale: string[]; status: string; approved_by?: string | null; pharmacy_confirmation_id?: string | null; }
+export interface SolidarityOverview { requests: SolidarityRequest[]; donations: SolidarityDonation[]; allocations: SolidarityAllocation[]; metrics: { open_need_tnd: number; committed_tnd: number; fulfilled_tnd: number; pending_approval: number }; }

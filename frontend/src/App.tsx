@@ -11,26 +11,20 @@ import {
 import { api } from './api';
 import { isRTL, UI_COPY, type Lang, type SurfaceId } from './i18n';
 import type { HealthResponse, TrustEvalResponse } from './types';
-import { CounterCopilot } from './components/CounterCopilot';
-import { PatientTracker } from './components/PatientTracker';
-import { CuratorConsole } from './components/CuratorConsole';
-import { BridgeFunder } from './components/BridgeFunder';
-import { AuditTrust } from './components/AuditTrust';
+import { SolidarityHub } from './components/SolidarityHub';
+import { Login } from './components/Login';
 
 const SURFACE_META: Array<{ id: SurfaceId; icon: typeof Stethoscope }> = [
-  { id: 'copilot', icon: Stethoscope },
-  { id: 'tracker', icon: Smartphone },
-  { id: 'curator', icon: GitBranch },
   { id: 'funder', icon: Wallet },
-  { id: 'audit', icon: ShieldCheck },
 ];
 
 export function App() {
-  const [surface, setSurface] = useState<SurfaceId>('copilot');
+  const [surface, setSurface] = useState<SurfaceId>('funder');
   const [lang, setLang] = useState<Lang>('fr');
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthOnline, setHealthOnline] = useState<boolean>(false);
   const [goldVerified, setGoldVerified] = useState<boolean>(true);
+  const [session, setSession] = useState<{ username: string; role: string } | null>(null);
 
   const copy = UI_COPY[lang];
   const rtl = isRTL(lang);
@@ -69,6 +63,8 @@ export function App() {
   function handleEvalComplete(evalRes: TrustEvalResponse) {
     setGoldVerified(evalRes.gold_set_verified && evalRes.invented_rule_incidents === 0);
   }
+
+  if (!session) return <Login onLogin={setSession} />;
 
   return (
     <div dir={rtl ? 'rtl' : 'ltr'} className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -114,6 +110,7 @@ export function App() {
                   </span>
                 )}
               </div>
+              <button type="button" onClick={() => { sessionStorage.removeItem('sanad_access_token'); setSession(null); }} className="text-xs font-semibold text-slate-500 hover:text-slate-900">{session.username} · Déconnexion</button>
 
               {/* Gold-Set Verified Badge */}
               <div
@@ -187,11 +184,7 @@ export function App() {
 
       {/* Active Surface Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
-        {surface === 'copilot' && <CounterCopilot lang={lang} />}
-        {surface === 'tracker' && <PatientTracker lang={lang} />}
-        {surface === 'curator' && <CuratorConsole lang={lang} />}
-        {surface === 'funder' && <BridgeFunder lang={lang} />}
-        {surface === 'audit' && <AuditTrust lang={lang} onEvalComplete={handleEvalComplete} />}
+        {surface === 'funder' && <SolidarityHub lang={lang} />}
       </main>
     </div>
   );

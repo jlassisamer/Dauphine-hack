@@ -101,8 +101,8 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", without_accents).strip()
 
 
-def decode_mock_ocr_image(image_b64: Optional[str]) -> tuple[bool, str]:
-    """Extract prescription text from optional base64 image metadata or mock payload."""
+def decode_embedded_text_image(image_b64: Optional[str]) -> tuple[bool, str]:
+    """Read explicitly embedded text only; this is not OCR for arbitrary image bytes."""
     if not image_b64 or not image_b64.strip():
         return False, ""
     raw = image_b64.strip()
@@ -112,7 +112,7 @@ def decode_mock_ocr_image(image_b64: Optional[str]) -> tuple[bool, str]:
         decoded_bytes = base64.b64decode(raw, validate=False)
         decoded_text = decoded_bytes.decode("utf-8", errors="ignore").strip()
         if decoded_text and any(c.isalnum() for c in decoded_text):
-            # Support JSON payload inside mock OCR image or plain text
+            # Support explicitly supplied text payloads only.
             if decoded_text.startswith("{"):
                 try:
                     obj = json.loads(decoded_text)
@@ -126,8 +126,7 @@ def decode_mock_ocr_image(image_b64: Optional[str]) -> tuple[bool, str]:
                 return True, printable
     except Exception:
         pass
-    # Realistic fallback when an actual binary image without embedded text is uploaded in demo
-    return True, "Lantus SoloStar 100 UI/ml + Glucophage 850 mg"
+    return False, ""
 
 
 def _extract_quantity_for_segment(segment: str) -> int:
@@ -146,7 +145,7 @@ def parse_prescription_text(
     image_b64: Optional[str] = None,
 ) -> tuple[list[PrescriptionLine], list[Medication], bool, str]:
     """Parse Derja/Arabic/French prescription or voice note into structured PrescriptionLine objects."""
-    ocr_used, ocr_text = decode_mock_ocr_image(image_b64)
+    ocr_used, ocr_text = decode_embedded_text_image(image_b64)
     combined_text = text.strip()
     if ocr_used and ocr_text:
         combined_text = f"{combined_text}\n{ocr_text}".strip() if combined_text else ocr_text

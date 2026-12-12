@@ -14,8 +14,13 @@ import type {
   ProgramRule,
   RuptureRisksResponse,
   TimelineEvent,
+  TrackerMessage,
   TrustEvalResponse,
   Voucher,
+  SolidarityAllocation,
+  SolidarityDonation,
+  SolidarityOverview,
+  SolidarityRequest,
 } from './types';
 
 export class ApiError extends Error {
@@ -30,9 +35,11 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = sessionStorage.getItem('sanad_access_token');
   const res = await fetch(`/api${path}`, {
     headers: {
       'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers || {}),
     },
     ...init,
@@ -61,6 +68,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  login: (payload: { username: string; password: string }) => request<{ access_token: string; role: string; username: string }>('/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
+  getSolidarityOverview: () => request<SolidarityOverview>('/solidarity/overview'),
+  createSolidarityRequest: (payload: Omit<SolidarityRequest, 'request_id' | 'medication_name' | 'governorate' | 'status' | 'reviewer_note' | 'submitted_at' | 'priority_score' | 'priority_explanation'>) => request<SolidarityRequest>('/solidarity/requests', { method: 'POST', body: JSON.stringify(payload) }),
+  reviewSolidarityRequest: (id: string, payload: { decision: 'eligible' | 'needs_information' | 'rejected'; reviewer_name: string; note?: string }) => request<SolidarityRequest>(`/solidarity/requests/${encodeURIComponent(id)}/review`, { method: 'POST', body: JSON.stringify(payload) }),
+  createDonation: (payload: Omit<SolidarityDonation, 'donation_id' | 'remaining_tnd' | 'status' | 'committed_at'>) => request<SolidarityDonation>('/solidarity/donations', { method: 'POST', body: JSON.stringify(payload) }),
+  runSolidarityMatch: () => request<{ proposed: SolidarityAllocation[]; unfunded_request_ids: string[] }>('/solidarity/match', { method: 'POST', body: '{}' }),
+  approveSolidarityAllocation: (id: string, reviewer_name: string) => request<SolidarityAllocation>(`/solidarity/allocations/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify({ reviewer_name }) }),
+  fulfillSolidarityAllocation: (id: string, pharmacy_confirmation_id: string) => request<SolidarityAllocation>(`/solidarity/allocations/${encodeURIComponent(id)}/fulfill`, { method: 'POST', body: JSON.stringify({ pharmacy_confirmation_id }) }),
   getHealth: () => request<HealthResponse>('/health'),
 
   getMedications: () => request<Medication[]>('/catalog/medications'),
@@ -182,6 +197,12 @@ export const api = {
     payload: { granted: boolean; consent_granted?: boolean; purpose?: string }
   ) =>
     request<PatientTrackerResponse>(`/patients/${encodeURIComponent(patientId)}/consent`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  sendPatientMessage: (patientId: string, payload: { text: string; language: LanguageCode }) =>
+    request<{ patient_message: TrackerMessage; assistant_message: TrackerMessage; run: { run_id: string; agent: string; model: string; status: string; tools_invoked: string[] } }>(`/patients/${encodeURIComponent(patientId)}/messages`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

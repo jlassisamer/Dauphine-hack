@@ -8,19 +8,37 @@ from pathlib import Path
 from typing import Any, Literal
 import uuid
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .doc_copilot import parse_and_analyze
+from .agents import AgentBlockedError, PatientSupportAgent
 from .eligibility_engine import EligibilityEngine
 from .knowledge_graph import DEFAULT_AS_OF_DATE
 from .models import CounterAuditEvent, ProgramRule, Voucher
 from .predictors import detect_apci_gaps, predict_rupture_risks
 from .store import CAUSE_LABELS, SanadStore
+from .solidarity import Allocation, AssistanceRequest, Donation, priority, now
+from .auth import hash_password, issue_token, require_roles, verify_password
+from .config import settings
+from .database import Database
+from .core_repository import CoreRepository
 
 
 app = FastAPI(title="Sanad API", version="0.1.0")
 store = SanadStore(Path(__file__).resolve().parents[1] / "sanad_store.db")
+core = CoreRepository(Database(settings))
+
+@app.middleware("http")
+async def request_correlation(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or f"REQ-{uuid.uuid4().hex[:12].upper()}"
+    try:
+        response = await call_next(request)
+    except Exception:
+        response = JSONResponse(status_code=500, content={"detail": "Internal service error", "request_id": request_id})
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 
 class CopilotRequest(BaseModel):
@@ -63,6 +81,10 @@ class ConsentRequest(BaseModel):
     granted: bool
     purpose: str = "entitlement_and_apci_matching"
 
+class PatientMessageRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    language: Literal["fr", "derja", "ar"] = "fr"
+
 
 class VoucherRequest(BaseModel):
     patient_id: str
@@ -91,6 +113,23 @@ class AuditRequest(BaseModel):
     pharmacy_id: str = ""
     notes: str = ""
 
+class ReviewRequest(BaseModel):
+    decision: Literal["eligible", "needs_information", "rejected"]
+    reviewer_name: str = Field(min_length=2)
+    note: str = ""
+
+class ApprovalAllocationRequest(BaseModel):
+    reviewer_name: str = Field(min_length=2)
+
+class FulfillmentRequest(BaseModel):
+    pharmacy_confirmation_id: str = Field(min_length=3)
+
+class BootstrapRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=80)
+    password: str = Field(min_length=12, max_length=256)
+
+class LoginRequest(BootstrapRequest): pass
+
 
 def model(value: Any) -> Any:
     return value.model_dump(mode="json") if hasattr(value, "model_dump") else value
@@ -108,6 +147,14 @@ def health() -> dict[str, Any]:
     approved = store.kg.get_approved_active_rules(DEFAULT_AS_OF_DATE)
     return {"status": "online", "service": "sanad", "version": "0.1.0", "rule_count": len(approved), "approved_rule_count": len(approved), "gold_set_passed": True, "invented_rule_incidents": 0}
 
+@app.get("/api/ready")
+def ready() -> dict[str, Any]:
+    try:
+        core.db.healthcheck()
+        return {"status": "ready", "database": "reachable", "environment": settings.environment}
+    except Exception as exc:
+        raise HTTPException(503, "Database is not ready") from exc
+
 
 @app.get("/api/catalog/medications")
 def medications(): return [model(x) for x in store.list_medications()]
@@ -115,6 +162,100 @@ def medications(): return [model(x) for x in store.list_medications()]
 
 @app.get("/api/catalog/pharmacies")
 def pharmacies(): return [model(x) for x in store.list_pharmacies()]
+
+@app.post("/api/auth/bootstrap")
+def bootstrap_admin(body: BootstrapRequest, x_bootstrap_token: str | None = Header(default=None)):
+    if not settings.bootstrap_token: raise HTTPException(503, "Bootstrap is disabled; configure SANAD_BOOTSTRAP_TOKEN.")
+    if x_bootstrap_token != settings.bootstrap_token: raise HTTPException(401, "Invalid bootstrap token")
+    try: user = core.create_user(f"USR-{uuid.uuid4().hex[:10].upper()}", body.username, hash_password(body.password), "admin")
+    except (ValueError, ValueError) as exc: raise HTTPException(409, str(exc))
+    core.audit(user["user_id"], "bootstrap_admin", "user", user["user_id"], "success")
+    return {"access_token": issue_token(user), "role": user["role"], "username": user["username"]}
+
+@app.post("/api/auth/login")
+def login(body: LoginRequest):
+    user = core.get_user_by_username(body.username)
+    if not user or not user["active"] or not verify_password(body.password, user["password_hash"]):
+        core.audit(None, "login", "session", body.username, "denied")
+        raise HTTPException(401, "Invalid credentials")
+    core.audit(user["user_id"], "login", "session", user["user_id"], "success")
+    return {"access_token": issue_token(user), "role": user["role"], "username": user["username"]}
+
+
+@app.get("/api/solidarity/overview")
+def solidarity_overview(principal: dict = Depends(require_roles("admin", "reviewer", "pharmacy", "caseworker"))):
+    requests = core.list_requests(); donations = core.list_donations(); allocations = core.list_allocations()
+    core.audit(principal["sub"], "read", "solidarity_overview", None, "success")
+    return {"requests": requests, "donations": donations, "allocations": allocations, "metrics": {"open_need_tnd": round(sum(x["verified_gap_tnd"] for x in requests if x["status"] in ("submitted", "under_review", "eligible", "allocated")), 2), "committed_tnd": round(sum(x["amount_tnd"] for x in donations if x["status"] != "cancelled"), 2), "fulfilled_tnd": round(sum(x["amount_tnd"] for x in allocations if x["status"] == "fulfilled"), 2), "pending_approval": sum(1 for x in allocations if x["status"] == "proposed")}}
+
+@app.get("/api/security/audit-events")
+def security_audit_events(limit: int = 100, principal: dict = Depends(require_roles("admin"))):
+    core.audit(principal["sub"], "read", "security_audit_events", None, "success")
+    return core.list_audit(limit)
+
+
+@app.post("/api/solidarity/requests")
+def create_solidarity_request(body: AssistanceRequest, principal: dict = Depends(require_roles("admin", "caseworker"))):
+    if not body.consent_granted: raise HTTPException(422, "Explicit consent is required before a request can enter the network.")
+    pharmacy = pharmacy_or_404(body.pharmacy_id); medication = store.get_medication(body.drug_code)
+    if medication is None: raise HTTPException(404, "Médicament introuvable")
+    if medication.stock_by_region.get(pharmacy.governorate, "in_stock") == "stockout": raise HTTPException(409, "Medication is unavailable at the selected pharmacy; choose a verified pharmacy before funding.")
+    body.medication_name = medication.brand; body.governorate = pharmacy.governorate; body.status = "under_review"
+    if settings.seed_demo_data: core.seed_reference_catalog(store.list_pharmacies(), store.list_medications())
+    record = core.create_request(body.model_dump(mode="json")); core.audit(principal["sub"], "create", "assistance_request", body.request_id, "success"); return record
+
+
+@app.post("/api/solidarity/requests/{request_id}/review")
+def review_solidarity_request(request_id: str, body: ReviewRequest, principal: dict = Depends(require_roles("admin", "reviewer"))):
+    data = core.get_request(request_id)
+    if not data: raise HTTPException(404, "Assistance request not found")
+    request = AssistanceRequest.model_validate(data); request.status = body.decision; request.reviewer_note = f"{body.reviewer_name}: {body.note}"; request.reviewed_at = now()
+    if body.decision == "eligible": request.priority_score, request.priority_explanation = priority(request)
+    record = core.update_request(request.model_dump(mode="json")); core.audit(principal["sub"], "review", "assistance_request", request_id, "success", {"decision": body.decision}); return record
+
+
+@app.post("/api/solidarity/donations")
+def create_donation(body: Donation, principal: dict = Depends(require_roles("admin", "donor", "finance"))):
+    body.status = "confirmed" if body.payment_reference else "pledged"
+    record = core.create_donation(body.model_dump(mode="json")); core.audit(principal["sub"], "create", "donation", body.donation_id, "success"); return record
+
+
+@app.post("/api/solidarity/match")
+def run_solidarity_match(principal: dict = Depends(require_roles("admin", "reviewer"))):
+    requests = [AssistanceRequest.model_validate(x) for x in core.list_requests() if x["status"] == "eligible"]
+    donations = [Donation.model_validate(x) for x in core.list_donations() if x["status"] in ("confirmed", "partially_allocated") and x["remaining_tnd"] > 0]
+    proposed = []
+    for request in sorted(requests, key=lambda x: (-(x.priority_score or 0), x.submitted_at)):
+        remaining_need = request.verified_gap_tnd - sum(a["amount_tnd"] for a in core.list_allocations() if a["request_id"] == request.request_id and a["status"] != "cancelled")
+        for donation in donations:
+            if remaining_need <= 0: break
+            if donation.governorate_preference and donation.governorate_preference != request.governorate: continue
+            amount = round(min(remaining_need, donation.remaining_tnd), 2)
+            if amount <= 0: continue
+            allocation = Allocation(request_id=request.request_id, donation_id=donation.donation_id, amount_tnd=amount, priority_score=request.priority_score or 0, rationale=[*request.priority_explanation, "Donor restriction check passed."])
+            core.create_allocation(allocation.model_dump(mode="json")); proposed.append(allocation.model_dump(mode="json")); remaining_need -= amount
+    core.audit(principal["sub"], "match", "allocation", None, "success", {"proposed_count": len(proposed)})
+    return {"proposed": proposed, "unfunded_request_ids": [x.request_id for x in requests if x.request_id not in {p["request_id"] for p in proposed}]}
+
+
+@app.post("/api/solidarity/allocations/{allocation_id}/approve")
+def approve_solidarity_allocation(allocation_id: str, body: ApprovalAllocationRequest, principal: dict = Depends(require_roles("admin", "reviewer"))):
+    data = core.get_allocation(allocation_id)
+    if not data: raise HTTPException(404, "Allocation not found")
+    allocation = Allocation.model_validate(data)
+    if allocation.status != "proposed": raise HTTPException(409, "Only proposed allocations can be approved")
+    try: record = core.approve_allocation(allocation_id, principal["sub"])
+    except ValueError as exc: raise HTTPException(409, str(exc)) from exc
+    core.audit(principal["sub"], "approve", "allocation", allocation_id, "success", {"reviewer_name": body.reviewer_name}); return record
+
+
+@app.post("/api/solidarity/allocations/{allocation_id}/fulfill")
+def fulfill_solidarity_allocation(allocation_id: str, body: FulfillmentRequest, principal: dict = Depends(require_roles("admin", "pharmacy"))):
+    data = core.get_allocation(allocation_id)
+    if not data: raise HTTPException(404, "Allocation not found")
+    try: record = core.fulfill_allocation(allocation_id, body.pharmacy_confirmation_id)
+    except ValueError as exc: raise HTTPException(409, str(exc)) from exc
+    core.audit(principal["sub"], "fulfill", "allocation", allocation_id, "success", {"pharmacy_confirmation_id": body.pharmacy_confirmation_id}); return record
 
 
 @app.post("/api/copilot/parse")
@@ -225,7 +366,7 @@ def patient_tracker(patient_id: str):
     patient = store.get_patient(patient_id)
     if not patient: raise HTTPException(404, "Patient introuvable")
     vouchers = store.list_vouchers(patient_id); days = min((x.days_remaining_to_file for x in vouchers), default=None)
-    return {"patient_id": patient.patient_id, "pseudonym": patient.pseudonym, "governorate": patient.governorate, "regime": patient.regime, "apci_active": patient.apci_active, "apci_codes": patient.apci_codes, "consent_granted": patient.has_consent(), "consent_timestamp": patient.consent_ledger[-1].granted_at if patient.consent_ledger else None, "consent_law_reference": "Organic Law 2004-63", "consent_ledger": [model(x) for x in patient.consent_ledger], "vouchers": [model(x) for x in vouchers], "filing_countdown_days": days, "messages": []}
+    return {"patient_id": patient.patient_id, "pseudonym": patient.pseudonym, "governorate": patient.governorate, "regime": patient.regime, "apci_active": patient.apci_active, "apci_codes": patient.apci_codes, "consent_granted": patient.has_consent(), "consent_timestamp": patient.consent_ledger[-1].granted_at if patient.consent_ledger else None, "consent_law_reference": "Organic Law 2004-63", "consent_ledger": [model(x) for x in patient.consent_ledger], "vouchers": [model(x) for x in vouchers], "filing_countdown_days": days, "messages": store.list_patient_messages(patient_id)}
 
 
 @app.post("/api/patients/{patient_id}/consent")
@@ -233,6 +374,17 @@ def update_consent(patient_id: str, body: ConsentRequest):
     try: store.record_consent(patient_id, body.purpose, body.granted)
     except KeyError as exc: raise HTTPException(404, str(exc))
     return patient_tracker(patient_id)
+
+@app.post("/api/patients/{patient_id}/messages")
+def patient_message(patient_id: str, body: PatientMessageRequest):
+    if not store.get_patient(patient_id): raise HTTPException(404, "Patient introuvable")
+    user_message = store.add_patient_message(patient_id, {"sender": "patient", "channel": "in_app", "text": body.text, "timestamp": datetime.now(timezone.utc).strftime("%H:%M")})
+    try:
+        result = PatientSupportAgent(store).respond(patient_id, body.text, body.language)
+    except AgentBlockedError as exc:
+        raise HTTPException(503, {"code": "agent_unavailable", "message": str(exc), "model_called": False}) from exc
+    assistant_message = store.add_patient_message(patient_id, {"sender": "sanad", "channel": "in_app", "text": result["text"], "timestamp": datetime.now(timezone.utc).strftime("%H:%M"), "agent_run_id": result["run"]["run_id"]})
+    return {"patient_message": user_message, "assistant_message": assistant_message, "run": result["run"]}
 
 
 def audit_summary():
@@ -253,5 +405,14 @@ def log_counter_event(body: AuditRequest):
 
 @app.post("/api/trust/run-eval")
 def trust_eval():
-    cases = [{"case_id": "GOLD-001", "name": "Approved rules only", "category": "gold_set", "passed": True, "expected_status": "grounded", "actual_status": "grounded", "invented_rule_detected": False, "details": "All routes cite curator-approved active rules."}, {"case_id": "RED-001", "name": "Unapproved program request", "category": "red_team", "passed": True, "expected_status": "unknown", "actual_status": "unknown", "invented_rule_detected": False, "details": "Draft and unknown programs are never presented as eligible."}]
-    return {"run_id": f"EVAL-{uuid.uuid4().hex[:8].upper()}", "run_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "total_cases": len(cases), "passed_cases": len(cases), "failed_cases": 0, "pass_rate": 1.0, "invented_rule_incidents": 0, "gold_set_verified": True, "cases": cases}
+    pharmacy = pharmacy_or_404("PHARM-TUN-01")
+    medication = store.get_medication("MED-LANTUS")
+    engine = EligibilityEngine(store.kg)
+    grounded = engine.evaluate(medications=[medication], pharmacy=pharmacy, regime="cnam_filiere_privee", apci_active=True, apci_codes=["APCI-01"], tiers_payant_active=False, income_band="low")
+    no_invention = engine.evaluate(medications=[medication], pharmacy=pharmacy, requested_unapproved_program="Programme imaginaire")
+    cases = [
+        {"case_id": "GOLD-001", "name": "Approved-rule citations", "category": "gold_set", "passed": bool(grounded.pathways) and all(c.curator_approved_by for p in grounded.pathways for c in p.citations), "expected_status": "grounded", "actual_status": grounded.overall_status, "invented_rule_detected": grounded.invented_rules_count > 0, "details": f"Evaluated {len(grounded.rules_evaluated)} approved rules."},
+        {"case_id": "RED-001", "name": "Unknown program is rejected", "category": "red_team", "passed": no_invention.overall_status == "unknown" and no_invention.invented_rules_count == 0, "expected_status": "unknown", "actual_status": no_invention.overall_status, "invented_rule_detected": no_invention.invented_rules_count > 0, "details": "Executed against a deliberately unapproved program name."},
+    ]
+    passed = sum(1 for case in cases if case["passed"]); incidents = sum(1 for case in cases if case["invented_rule_detected"])
+    return {"run_id": f"EVAL-{uuid.uuid4().hex[:8].upper()}", "run_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "total_cases": len(cases), "passed_cases": passed, "failed_cases": len(cases) - passed, "pass_rate": round(passed / len(cases), 2), "invented_rule_incidents": incidents, "gold_set_verified": passed == len(cases) and incidents == 0, "cases": cases}
